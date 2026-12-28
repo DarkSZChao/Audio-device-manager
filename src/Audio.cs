@@ -1,9 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
-using System.IO;
 using System.Runtime.InteropServices;
-using System.Text.RegularExpressions;
 using System.Threading;
 
 namespace AudioDeviceManager
@@ -246,27 +244,6 @@ namespace AudioDeviceManager
             return output == null ? "无播放设备" : (mismatch ? "播放与通话设备不同" : "播放与通话设备一致");
         }
 
-        // Known audio hosts can be matched even if Windows hides the executable path.
-        static readonly Regex WallpaperHost = new Regex(
-            @"^(?:web|edge)?wallpaper(?:[ ._-]?(?:engine|ui))?(?:[ ._-]?(?:32|64|x86|x64|arm64))?(?:\.exe)?$",
-            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
-
-        internal static bool IsWallpaper(string name, Func<string> resolvePath = null)
-        {
-            if (String.IsNullOrEmpty(name) || name.IndexOf("wallpaper", StringComparison.OrdinalIgnoreCase) < 0) return false;
-            if (WallpaperHost.IsMatch(name)) return true;
-            string imagePath = resolvePath == null ? null : resolvePath();
-            if (String.IsNullOrEmpty(imagePath)) return false;
-
-            // Accept new variants beside the main executable or in its bin directory.
-            // A substring alone would also catch unrelated wallpaper applications.
-            string folder = Path.GetDirectoryName(imagePath);
-            if (String.Equals(Path.GetFileName(folder), "bin", StringComparison.OrdinalIgnoreCase))
-                folder = Path.GetDirectoryName(folder);
-            return !String.IsNullOrEmpty(folder) &&
-                (File.Exists(Path.Combine(folder, "wallpaper32.exe")) || File.Exists(Path.Combine(folder, "wallpaper64.exe")));
-        }
-
         // Keep one COM reference per live session until it disappears. Callbacks
         // only wake the worker. Enumeration, writes and teardown stay on its thread.
         sealed class Watch : IDisposable
@@ -352,11 +329,7 @@ namespace AudioDeviceManager
             {
                 using (var process = Process.GetProcessById(pid))
                 {
-                    key = rules.Match(process.ProcessName, () =>
-                    {
-                        var module = process.MainModule;
-                        return module == null ? null : module.FileName;
-                    });
+                    key = rules.Match(process.ProcessName);
                     if (key == null)
                     {
                         seenUnrelated.Add(id);

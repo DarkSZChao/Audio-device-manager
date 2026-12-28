@@ -77,14 +77,14 @@ namespace AudioDeviceManager
         {
             running.Clear();
             var existing = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (RuleRow row in rows.Controls) existing.Add(AppRule.GroupKey(row.Key));
+            foreach (RuleRow row in rows.Controls) existing.Add(row.Key);
             foreach (var process in Process.GetProcesses())
                 using (process)
                 {
                     try
                     {
                         string name = process.ProcessName;
-                        if (process.Id > 4 && !existing.Contains(AppRule.GroupKey(name))) running.Add(name + ".exe");
+                        if (process.Id > 4 && !existing.Contains(name)) running.Add(name + ".exe");
                     }
                     catch (InvalidOperationException) { }
                     catch (System.ComponentModel.Win32Exception) { }
@@ -122,9 +122,8 @@ namespace AudioDeviceManager
         void AddProcess()
         {
             string name = AppRule.ProcessName(processName.Text);
-            string group = AppRule.GroupKey(name);
             foreach (RuleRow row in rows.Controls)
-                if (String.Equals(AppRule.GroupKey(row.Key), group, StringComparison.OrdinalIgnoreCase))
+                if (String.Equals(row.Key, name, StringComparison.OrdinalIgnoreCase))
                 {
                     rows.ScrollControlIntoView(row);
                     hint.Text = "该进程已经在列表中。";

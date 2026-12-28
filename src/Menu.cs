@@ -5,7 +5,7 @@ using System.Windows.Forms;
 
 [assembly: AssemblyProduct("AudioDeviceManager")]
 [assembly: AssemblyTitle("音频设备管理器")]
-[assembly: AssemblyVersion("1.6.0.0")]
+[assembly: AssemblyVersion("1.6.2.0")]
 
 namespace AudioDeviceManager
 {

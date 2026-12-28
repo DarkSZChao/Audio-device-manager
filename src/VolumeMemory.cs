@@ -38,13 +38,12 @@ namespace AudioDeviceManager
                     if (app.Group != null) shared.Add(app.Group, memory);
                     memories.Add(memory);
                 }
-                groups.Add(AppRule.GroupKey(app.Name), memory);
+                groups.Add(app.Name, memory);
             }
         }
 
-        public string Match(string name, Func<string> path = null)
+        public string Match(string name)
         {
-            name = AppRule.GroupKey(name, path);
             return groups.ContainsKey(name) ? name : null;
         }
 

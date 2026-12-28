@@ -37,11 +37,6 @@ namespace AudioDeviceManager
                 throw new InvalidDataException("请输入有效的进程名，例如 player.exe。");
             return name;
         }
-
-        public static string GroupKey(string name, Func<string> path = null)
-        {
-            return Audio.IsWallpaper(name, path) ? "wallpaper" : name;
-        }
     }
 
     [DataContract]
@@ -49,24 +44,15 @@ namespace AudioDeviceManager
     {
         [DataMember(Name = "syncCommunicationDevice", Order = 1, IsRequired = true)]
         public bool Sync = true;
-        [DataMember(Name = "volumeEnabled", Order = 2)]
+        [DataMember(Name = "volumeEnabled", Order = 2, IsRequired = true)]
         public bool VolumeEnabled = true;
-        [DataMember(Name = "applications", Order = 3)]
+        [DataMember(Name = "applications", Order = 3, IsRequired = true)]
         public List<AppRule> Applications = new List<AppRule>();
-
-        // Read old configs once. Subsequent saves contain only the common application list.
-        [DataMember(Name = "limitWallpaperVolume", EmitDefaultValue = false)]
-        bool? legacyEnabled;
-        [DataMember(Name = "maxVolumePercent", EmitDefaultValue = false)]
-        int? legacyMaximum;
-        [DataMember(Name = "rememberedVolumePercent", EmitDefaultValue = false)]
-        decimal? legacyMemory;
 
         public bool AnyVolumeEnabled { get { return VolumeEnabled && Applications.Exists(app => app.Enabled); } }
         public AppRule Find(string name)
         {
-            string key = AppRule.GroupKey(name);
-            return Applications.Find(app => String.Equals(AppRule.GroupKey(app.Name), key, StringComparison.OrdinalIgnoreCase));
+            return Applications.Find(app => String.Equals(app.Name, name, StringComparison.OrdinalIgnoreCase));
         }
         internal static readonly string FileName = Path.Combine(Worker.ProjectFolder, "config.json");
 
@@ -86,9 +72,10 @@ namespace AudioDeviceManager
             }
         }
 
-        public static Options Load()
+        public static Options Load() { return Access(null); }
+
+        static Options ReadConfig()
         {
-            if (!File.Exists(FileName)) return new Options();
             try
             {
                 using (var input = new FileStream(FileName, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete))
@@ -96,40 +83,30 @@ namespace AudioDeviceManager
                 using (var json = new MemoryStream(Encoding.UTF8.GetBytes(reader.ReadToEnd())))
                 {
                     var result = (Options)new DataContractJsonSerializer(typeof(Options)).ReadObject(json);
-                    if (result == null || result.legacyEnabled.HasValue != result.legacyMaximum.HasValue)
-                        throw new InvalidDataException("请检查 config.json 中的音量设置。");
-                    if (result.legacyEnabled.HasValue)
-                    {
-                        if (result.Applications == null) result.Applications = new List<AppRule>();
-                        result.Applications.Insert(0, new AppRule { Name = "wallpaper", Enabled = result.legacyEnabled.Value,
-                            Percent = result.legacyMaximum.Value, Remembered = result.legacyMemory });
-                        result.VolumeEnabled = true;
-                        result.legacyEnabled = null;
-                        result.legacyMaximum = null;
-                        result.legacyMemory = null;
-                    }
-                    if (result.Applications == null) throw new InvalidDataException("config.json 缺少应用列表。");
+                    if (result == null || result.Applications == null)
+                        throw new InvalidDataException("config.json 缺少应用列表。");
                     var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                     foreach (var app in result.Applications)
                     {
                         if (app == null || app.Percent < 0 || app.Percent > 100 || app.Remembered < 0 || app.Remembered > 100)
                             throw new InvalidDataException("请检查 config.json 中的进程和音量设置。");
                         app.Name = AppRule.ProcessName(app.Name);
-                        if (!names.Add(AppRule.GroupKey(app.Name))) throw new InvalidDataException("重复的进程名 " + app.Name);
+                        if (!names.Add(app.Name)) throw new InvalidDataException("重复的进程名 " + app.Name);
                     }
                     result.NormalizeGroups();
                     return result;
                 }
             }
+            catch (FileNotFoundException) { return new Options(); }
             catch (SerializationException e)
             {
                 throw new InvalidDataException("无法读取 config.json，请检查文件格式和设置字段。", e);
             }
         }
 
-        // The menu and the worker each own different fields. Merge under one
-        // interprocess lock, then publish the complete file in a single operation.
-        static void Update(Action<Options> change)
+        // Readers and writers share the lock so a read during replacement
+        // cannot mistake a temporarily missing file for a first run.
+        static Options Access(Action<Options> change)
         {
             using (var gate = new Mutex(false, Worker.Shared + "Config"))
             {
@@ -140,7 +117,8 @@ namespace AudioDeviceManager
                 catch (AbandonedMutexException) { } // The caller now owns the mutex.
                 try
                 {
-                    Options latest = Load();
+                    Options latest = ReadConfig();
+                    if (change == null) return latest;
                     change(latest);
                     string temp = FileName + "." + Guid.NewGuid() + ".tmp";
                     try
@@ -152,6 +130,7 @@ namespace AudioDeviceManager
                         else File.Move(temp, FileName);
                     }
                     finally { if (File.Exists(temp)) File.Delete(temp); }
+                    return latest;
                 }
                 finally { gate.ReleaseMutex(); }
             }
@@ -159,7 +138,7 @@ namespace AudioDeviceManager
 
         public void Save()
         {
-            Update(value =>
+            Access(value =>
             {
                 value.Sync = Sync;
                 value.VolumeEnabled = VolumeEnabled;
@@ -177,7 +156,7 @@ namespace AudioDeviceManager
 
         public static void Remember(float volume, string name, string expectedGroup = null)
         {
-            Update(value =>
+            Access(value =>
             {
                 var app = value.Find(name);
                 // A worker may flush a final slider change after the menu has regrouped apps.

@@ -96,19 +96,23 @@ namespace AudioDeviceManager
             var actual = Options.Load();
             Assert(!actual.Sync && actual.AnyVolumeEnabled && actual.Applications[0].Percent == 12 && ReadMemory() == .08f, "Worker preserves menu settings");
             Assert(Directory.GetFiles(TestFolder).Length == 1, "Single JSON config");
-            File.WriteAllText(Options.FileName, "invalid");
-            try { menu.Save(); throw new Exception("Invalid JSON overwritten"); }
-            catch (InvalidDataException) { Assert(File.ReadAllText(Options.FileName) == "invalid", "Invalid JSON retained"); }
+            foreach (var invalid in new[] { "invalid", "{\"syncCommunicationDevice\":true}",
+                "{\"syncCommunicationDevice\":true,\"applications\":[]}" })
+            {
+                File.WriteAllText(Options.FileName, invalid);
+                try { menu.Save(); throw new Exception("Invalid config overwritten"); }
+                catch (InvalidDataException) { Assert(File.ReadAllText(Options.FileName) == invalid, "Invalid config retained"); }
+            }
             File.Delete(Options.FileName);
             Console.WriteLine("Portable JSON and independent settings updates passed.");
         }
 
         static void CheckApplications()
         {
-            File.WriteAllText(Options.FileName, "{\"syncCommunicationDevice\":false,\"limitWallpaperVolume\":true," +
-                "\"maxVolumePercent\":10,\"rememberedVolumePercent\":7}");
+            WithApp().Save();
+            Options.Remember(.07f, "wallpaper");
             var menu = Options.Load();
-            Assert(menu.AnyVolumeEnabled && menu.Find("wallpaper").Volume == .07f && menu.Applications.Count == 1, "Read previous config");
+            Assert(menu.AnyVolumeEnabled && menu.Find("wallpaper").Volume == .07f && menu.Applications.Count == 1, "Read saved rule");
             Assert(AppRule.ProcessName(@"C:\Music Player\App.Host.EXE") == "App.Host", "Path with dots");
             foreach (var invalid in new[] { "", "*.exe", "a/b", "a.exe.exe" })
             {
@@ -128,7 +132,7 @@ namespace AudioDeviceManager
             using (var rules = new VolumeRules(Options.Load()))
             {
                 Assert(rules.Match("Disabled") == null && rules.Match("PlayerPro") == null, "Only enabled exact names");
-                wallpaper.Key = rules.Match("webwallpaper64");
+                wallpaper.Key = rules.Match("wallpaper");
                 one.Key = rules.Match("app.host");
                 two.Key = rules.Match("APP.HOST");
                 player.Key = rules.Match("player");
@@ -154,8 +158,7 @@ namespace AudioDeviceManager
             var latest = Options.Load();
             Assert(latest.Find("Player") == null && latest.AnyVolumeEnabled, "Pending write cannot restore deleted app");
             var restarted = new VolumeRules(latest);
-            Assert(restarted.Match("wallpaper64") == null && !File.ReadAllText(Options.FileName).Contains("limitWallpaperVolume"),
-                "Wallpaper removal survives migration");
+            Assert(restarted.Match("wallpaper") == null && latest.Find("wallpaper") == null, "Removed rule stays absent");
             one.Value = wallpaper.Value = player.Value = 1;
             two.Value = .03f;
             restarted.Protect(sessions);
@@ -180,8 +183,9 @@ namespace AudioDeviceManager
             var resumed = Options.Load();
             var rulesAfterResume = new VolumeRules(resumed);
             Assert(resumed.AnyVolumeEnabled && resumed.Find("App.Host").Volume == .13f &&
-                !resumed.Find("Disabled").Enabled && resumed.Find("wallpaper64").Volume == null &&
-                rulesAfterResume.Match("webwallpaper64") == "wallpaper", "Restore app preferences and re-add wallpaper");
+                !resumed.Find("Disabled").Enabled && resumed.Find("wallpaper64") == null &&
+                rulesAfterResume.Match("webwallpaper64") == null && rulesAfterResume.Match("wallpaper32") != null,
+                "Restore app preferences and match only the added process");
             resumed.Applications.Clear();
             resumed.Save();
             Options.Remember(.09f, "wallpaper32");
@@ -215,7 +219,7 @@ namespace AudioDeviceManager
             var sessions = new[] { first, second };
             using (var rules = new VolumeRules(linked))
             {
-                first.Key = rules.Match("wallpaper64");
+                first.Key = rules.Match("wallpaper");
                 second.Key = rules.Match("PLAYER");
                 Assert(rules.Match("Game") == null, "Linked member can be disabled");
                 rules.Protect(sessions);
@@ -247,46 +251,36 @@ namespace AudioDeviceManager
             Console.WriteLine("Linked app memory, ceilings, detachment and late writes passed.");
         }
 
-        static void CheckWallpaperVariants()
+        static void CheckExplicitLinks()
         {
-            WithApp().Save();
-            foreach (string name in new[] { "wallpaper", "wallpaper32.exe", "Wallpaper64", "wallpaper_x64",
-                "Wallpaper Engine", "wallpaperui", "webwallpaper32", "webwallpaper64.exe", "EDGEWALLPAPER64.exe",
-                "edgewallpaper-arm64" })
-                Assert(Audio.IsWallpaper(name), "Wallpaper host: " + name);
-            foreach (string name in new[] { "discord", "wallpaperservice32", "BingWallpaper", "WallpaperChanger" })
-                Assert(!Audio.IsWallpaper(name), "Unrelated process: " + name);
-
-            string marker = Path.Combine(TestFolder, "wallpaper32.exe");
-            string variant = Path.Combine(TestFolder, "bin", "wallpaper_next.exe");
-            Assert(!Audio.IsWallpaper("wallpaper_next", () => variant), "Unverified directory");
-            File.WriteAllBytes(marker, new byte[0]);
-            try
-            {
-                Assert(Audio.IsWallpaper("wallpaper_next", () => variant), "New bin host");
-                Assert(Audio.IsWallpaper("wallpaper_beta", () => Path.Combine(TestFolder, "wallpaper_beta.exe")), "New root host");
-                Assert(!Audio.IsWallpaper("other", () => variant), "Unrelated sibling");
-            }
-            finally { File.Delete(marker); }
-
+            var settings = new Options();
+            settings.Applications.Add(new AppRule { Name = "wallpaper32", Percent = 10 });
+            settings.Applications.Add(new AppRule { Name = "wallpaper64", Percent = 25 });
+            settings.Save();
             var main32 = Session(1f);
-            var web = Session(1f);
             var main64 = Session(1f);
-            using (var memory = Memory(10))
+            using (var rules = new VolumeRules(Options.Load()))
             {
-                memory.Apply(new[] { main32, web });
-                web.Value = .06f;
-                memory.Apply(new[] { main32, web });
-                Assert(main32.Value == .06f, "Web host updates main host");
-                memory.Apply(new[] { main64, web });
-                Assert(main64.Value == .06f, "New 64-bit host inherits shared volume");
-                main64.Value = .03f;
-                memory.Apply(new[] { main64, web });
-                Assert(web.Value == .03f, "64-bit host updates web host");
+                main32.Key = rules.Match("WALLPAPER32");
+                main64.Key = rules.Match("wallpaper64");
+                Assert(rules.Match("wallpaper") == null && rules.Match("webwallpaper32") == null, "No implicit aliases");
+                rules.Apply(new[] { main32, main64 });
+                Assert(main32.Value == .10f && main64.Value == .25f, "Independent ceilings by default");
             }
-            Assert(ReadMemory() == .03f, "One persistent value for all variants");
+            settings.Find("wallpaper32").Group = settings.Find("wallpaper64").Group = "linked";
+            settings.Find("wallpaper64").MemorySource = "wallpaper32";
+            settings.Save();
+            using (var rules = new VolumeRules(Options.Load()))
+            {
+                rules.Apply(new[] { main32, main64 });
+                Assert(main64.Value == .10f, "Explicit link shares levels");
+                main64.Value = .03f;
+                rules.Apply(new[] { main32, main64 });
+                Assert(main32.Value == .03f, "Linked slider adjustment");
+            }
+            Assert(Options.Load().Applications.TrueForAll(app => app.Volume == .03f), "Persistent explicit link");
             File.Delete(Options.FileName);
-            Console.WriteLine("Wallpaper variants and shared volume passed.");
+            Console.WriteLine("Exact process matching and explicit links passed.");
         }
 
         static void CheckNotifications()
@@ -322,7 +316,7 @@ namespace AudioDeviceManager
                 CheckConfig();
                 CheckApplications();
                 CheckLinkedApps();
-                CheckWallpaperVariants();
+                CheckExplicitLinks();
                 CheckMemory();
                 var quiet = Session(.02f);
                 var reset = Session(1f);
@@ -351,9 +345,30 @@ namespace AudioDeviceManager
                 }
                 Worker.Start();
                 Assert(Worker.Running && !Worker.Protecting, "Worker missing");
-                options.Applications[0].Percent = 12;
+                // A synthetic process has no audio sessions. A reload still clamps its saved level.
+                string probe = "ADM-test-" + Guid.NewGuid().ToString("N");
+                options.Applications.Clear();
+                options.Applications.Add(new AppRule { Name = probe, Percent = 50 });
                 options.Save();
-                Assert(Options.Load().Applications[0].Percent == 12, "Settings update");
+                Options.Remember(.50f, probe);
+                options.VolumeEnabled = true;
+                foreach (int cap in new[] { 12, 9 })
+                {
+                    options.Applications[0].Percent = cap;
+                    options.Save();
+                    var timeout = System.Diagnostics.Stopwatch.StartNew();
+                    while (true)
+                    {
+                        var rule = Options.Load().Find(probe);
+                        Assert(rule != null, "Missing rule during config replacement");
+                        if (rule.Volume == cap / 100f) break;
+                        Assert(timeout.ElapsedMilliseconds < 5000, "Running worker did not apply settings");
+                        Thread.Sleep(25);
+                    }
+                }
+                Console.WriteLine("Live settings reload passed without restarting the worker.");
+                options.VolumeEnabled = false;
+                options.Save();
                 Worker.Stop();
                 Assert(!Worker.Running && File.Exists(Worker.Exe), "Stop leaves project executable intact");
                 Worker.Start();
