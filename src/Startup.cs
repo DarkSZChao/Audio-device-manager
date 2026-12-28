@@ -56,7 +56,7 @@ namespace AudioDeviceManager
         internal dynamic Definition(bool boot)
         {
             dynamic def = service.NewTask(0);
-            def.RegistrationInfo.Description = boot ? "音频设备管理器 · 登录前保护壁纸音量" : "音频设备管理器 · 通话同步和壁纸音量管理";
+            def.RegistrationInfo.Description = boot ? "音频设备管理器 · 登录前保护应用音量" : "音频设备管理器 · 通话同步和应用音量管理";
             def.Principal.UserId = Sid;
             def.Principal.LogonType = boot ? 2 : 3; // S4U or interactive token
             def.Principal.RunLevel = 0;

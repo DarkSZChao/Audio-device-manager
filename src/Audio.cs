@@ -168,6 +168,12 @@ namespace AudioDeviceManager
         internal bool Listening { get { return changes != null; } }
         internal readonly AutoResetEvent VolumeChanged = new AutoResetEvent(false);
         internal bool NotificationsReady { get; private set; }
+        readonly VolumeRules rules;
+
+        public Audio(VolumeRules rules = null)
+        {
+            this.rules = rules ?? new VolumeRules(new Options());
+        }
 
         static object Create(string id) { return Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid(id))); }
         static void Release(object value) { if (value != null) Marshal.ReleaseComObject(value); }
@@ -268,7 +274,7 @@ namespace AudioDeviceManager
             readonly IControl control;
             readonly IVolume volume;
             readonly SessionChanges callback;
-            public readonly WallpaperLevel Level;
+            public readonly SessionLevel Level;
             public bool Seen;
 
             public bool Listening { get { return callback != null; } }
@@ -277,7 +283,7 @@ namespace AudioDeviceManager
             {
                 control = session;
                 volume = (IVolume)session;
-                Level = new WallpaperLevel { Set = Set };
+                Level = new SessionLevel { Set = Set };
                 var sink = new SessionChanges { Wake = wake, VolumeWake = volumeWake };
                 try
                 {
@@ -313,12 +319,12 @@ namespace AudioDeviceManager
         }
 
         readonly Dictionary<string, Watch> watches = new Dictionary<string, Watch>();
-        readonly List<WallpaperLevel> levels = new List<WallpaperLevel>();
+        readonly List<SessionLevel> levels = new List<SessionLevel>();
         // Session instance IDs last for one session only, unlike reusable process IDs.
         readonly HashSet<string> unrelated = new HashSet<string>();
         readonly HashSet<string> seenUnrelated = new HashSet<string>();
 
-        public List<WallpaperLevel> ReadTrackedVolumes()
+        public List<SessionLevel> ReadTrackedVolumes()
         {
             foreach (var watch in watches.Values) watch.ReadVolume();
             return levels;
@@ -341,15 +347,17 @@ namespace AudioDeviceManager
                 return;
             }
             if (unrelated.Contains(id)) { seenUnrelated.Add(id); return; }
+            string key;
             try
             {
                 using (var process = Process.GetProcessById(pid))
                 {
-                    if (!IsWallpaper(process.ProcessName, () =>
+                    key = rules.Match(process.ProcessName, () =>
                     {
                         var module = process.MainModule;
                         return module == null ? null : module.FileName;
-                    }))
+                    });
+                    if (key == null)
                     {
                         seenUnrelated.Add(id);
                         return;
@@ -360,6 +368,7 @@ namespace AudioDeviceManager
             catch (InvalidOperationException) { return; }
             catch (System.ComponentModel.Win32Exception) { return; }
             watch = new Watch(control, wake, VolumeChanged, report);
+            watch.Level.Key = key;
             watches.Add(id, watch);
             session = null; // ownership transferred to Watch
             watch.Sample(state == 1, preferred);
@@ -429,7 +438,7 @@ namespace AudioDeviceManager
             finally { Release(sessions); }
         }
 
-        public List<WallpaperLevel> ReadVolumes(AutoResetEvent wake, Action<string> report)
+        public List<SessionLevel> ReadVolumes(AutoResetEvent wake, Action<string> report)
         {
             NotificationsReady = changes != null;
             seenUnrelated.Clear();

@@ -5,7 +5,7 @@ using System.Windows.Forms;
 
 [assembly: AssemblyProduct("AudioDeviceManager")]
 [assembly: AssemblyTitle("音频设备管理器")]
-[assembly: AssemblyVersion("1.3.1.0")]
+[assembly: AssemblyVersion("1.6.0.0")]
 
 namespace AudioDeviceManager
 {
@@ -19,7 +19,7 @@ namespace AudioDeviceManager
                 int result = 0;
                 var thread = new System.Threading.Thread(delegate()
                 {
-                    try { if (args[0] == "--boot") Worker.RunBoot(Worker.Protect); else Worker.Run(); }
+                    try { if (args[0] == "--boot") Worker.RunBoot((rules, sessions) => rules.Protect(sessions)); else Worker.Run(); }
                     catch (Exception e) { Worker.Log(e.ToString()); result = 1; }
                 });
                 thread.SetApartmentState(System.Threading.ApartmentState.MTA);
@@ -39,7 +39,7 @@ namespace AudioDeviceManager
         }
     }
 
-    sealed class Menu : Form
+    sealed partial class Menu : Form
     {
         const string Title = "音频设备管理器";
         static readonly Color Ink = Color.FromArgb(26, 43, 62), Muted = Color.FromArgb(80, 99, 118),
@@ -47,13 +47,12 @@ namespace AudioDeviceManager
             Rust = Color.FromArgb(155, 64, 35);
         readonly Font normal = new Font("Microsoft YaHei UI", 10);
         readonly Font bold = new Font("Microsoft YaHei UI", 11, FontStyle.Bold);
-        readonly Label status, hint, autoState, playback, communication, memory;
+        readonly Label status, hint, autoState, playback, communication;
         readonly Timer deviceTimer = new Timer { Interval = 1500 };
         readonly System.Threading.AutoResetEvent devicesChanged = new System.Threading.AutoResetEvent(false);
         Audio deviceMonitor;
         DateTime lastConfigWrite, nextDeviceCheck;
-        readonly CheckBox sync, limit;
-        readonly NumericUpDown percent;
+        readonly CheckBox sync;
         readonly Button run, add, remove;
 
         public Menu()
@@ -66,7 +65,7 @@ namespace AudioDeviceManager
             FormBorderStyle = FormBorderStyle.FixedSingle;
             StartPosition = FormStartPosition.CenterScreen;
             AutoScaleMode = AutoScaleMode.None;
-            ClientSize = new Size(616, 448);
+            ClientSize = new Size(616, 617);
             LabelAt(this, Title, 22, 11, 326, 43, new Font("Microsoft YaHei UI", 17, FontStyle.Bold));
             status = LabelAt(this, "", 316, 17, 276, 34, normal);
             status.TextAlign = ContentAlignment.MiddleRight;
@@ -77,26 +76,16 @@ namespace AudioDeviceManager
             communication = LabelAt(this, "", 82, 81, 507, 23, normal);
             playback.AutoEllipsis = communication.AutoEllipsis = true;
             playback.UseMnemonic = communication.UseMnemonic = false;
-            Panel audio = Card(118, 131);
+            Panel audio = Card(118, 300);
             LabelAt(audio, "播放设置", 18, 13, 240, 30, bold);
             ButtonAt(audio, "保存设置", 454, 12, 102, Save);
             Options options;
             try { options = Options.Load(); }
             catch (Exception e) { Error(e); options = new Options(); }
             sync = CheckAt(audio, "默认通话设备跟随系统播放设备", 48, options.Sync);
-            limit = CheckAt(audio, "记住并限制 Wallpaper Engine 音量", 84, options.Limit);
-            limit.Width = 254;
-            memory = LabelAt(audio, "", 275, 84, 102, 30, normal);
-            memory.TextAlign = ContentAlignment.MiddleRight;
-            memory.ForeColor = Teal;
-            LabelAt(audio, "最高音量", 391, 85, 72, 28, normal);
-            percent = new NumericUpDown { Minimum = 0, Maximum = 100, Value = options.Percent,
-                Location = new Point(464, 86), Width = 63, Enabled = limit.Checked, TextAlign = HorizontalAlignment.Center };
-            audio.Controls.Add(percent);
-            LabelAt(audio, "%", 532, 83, 30, 30, normal);
-            limit.CheckedChanged += delegate { percent.Enabled = memory.Visible = limit.Checked; };
+            BuildApplications(audio, options);
 
-            Panel background = Card(261, 138);
+            Panel background = Card(430, 138);
             LabelAt(background, "启动管理", 18, 13, 139, 30, bold);
             run = ButtonAt(background, "", 18, 59, 139, ToggleWorker, true);
             var scheduler = new GroupBox
@@ -108,12 +97,12 @@ namespace AudioDeviceManager
             add = ButtonAt(scheduler, "添加", 194, 42, 79, AddTasks);
             remove = ButtonAt(scheduler, "移除", 284, 42, 79, RemoveTasks);
             remove.ForeColor = Rust;
-            hint = LabelAt(this, "手动启停不改变计划任务，关闭菜单不影响后台。", 23, 406, 484, 33, normal);
+            hint = LabelAt(this, "手动启停不改变计划任务，关闭菜单不影响后台。", 23, 575, 484, 33, normal);
             hint.ForeColor = Muted;
-            ButtonAt(this, "刷新", 516, 406, 76, delegate { UpdateDevices(true); hint.Text = "已刷新后台和自启状态。"; });
+            ButtonAt(this, "刷新", 516, 575, 76, delegate { UpdateDevices(true); hint.Text = "已刷新后台和自启状态。"; });
             using (Graphics g = CreateGraphics())
             {
-                float scale = g.DpiX / 96f;
+                scale = g.DpiX / 96f;
                 if (scale != 1f) Scale(new SizeF(scale, scale));
             }
             AutoScroll = true;
@@ -144,12 +133,11 @@ namespace AudioDeviceManager
                 DateTime modified = System.IO.File.GetLastWriteTimeUtc(Options.FileName);
                 if (force || modified != lastConfigWrite)
                 {
-                    float? level = VolumeMemory.Read();
-                    memory.Text = level.HasValue ? "已记住 " + (level.Value * 100).ToString("0.##") + "%" : "尚未记录";
-                    memory.Visible = limit.Checked;
+                    UpdateMemories(Options.Load());
                     lastConfigWrite = modified;
                 }
             }
+            catch (System.IO.InvalidDataException) { }
             catch (System.IO.IOException) { }
             catch (UnauthorizedAccessException) { }
             if (!force && !devicesChanged.WaitOne(0) && DateTime.UtcNow < nextDeviceCheck) return;
@@ -203,8 +191,8 @@ namespace AudioDeviceManager
             button.Click += delegate
             {
                 try { action(); }
-                catch (Exception e) { hint.Text = "操作未完成，请核对后台和自启状态。"; Error(e); }
-                finally { RefreshState(); }
+                catch (Exception e) { hint.Text = "操作未完成。"; Error(e); }
+                finally { if (parent == this || button == add || button == remove || button == run) RefreshState(); }
             };
             parent.Controls.Add(button);
             return button;
@@ -259,21 +247,16 @@ namespace AudioDeviceManager
                 button.BackColor = button.Enabled ? Light : Color.FromArgb(246, 247, 248);
         }
 
-        Options Values()
-        {
-            return new Options { Sync = sync.Checked, Limit = limit.Checked, Percent = (int)percent.Value };
-        }
-
         void Save()
         {
-            Values().Save();
+            SaveSettings();
             hint.Text = Worker.Running ? "已保存，后台将立即应用设置。" : "已保存，后台启动后生效。";
         }
 
         void AddTasks()
         {
             var tasks = new Startup();
-            Values().Save();
+            SaveSettings();
             if (tasks.State(false) != TaskState.Enabled) tasks.Set(false, true);
             try
             {
@@ -286,7 +269,7 @@ namespace AudioDeviceManager
         void ToggleWorker()
         {
             if (Worker.Running || Worker.Protecting) { Worker.Stop(); hint.Text = "已停止后台，计划任务保持不变。"; }
-            else { Values().Save(); Worker.Start(); hint.Text = "已保存并启动后台。"; }
+            else { SaveSettings(); Worker.Start(); hint.Text = "已保存并启动后台。"; }
         }
 
         void RemoveTasks()

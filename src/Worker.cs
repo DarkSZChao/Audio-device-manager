@@ -13,11 +13,22 @@ namespace AudioDeviceManager
 #if CHECK
         public static readonly string ProjectFolder = Check.TestFolder;
         static readonly string Prefix = @"Local\" + Path.GetFileName(ProjectFolder) + ".";
+        static readonly string WorkerMutex = Prefix + "Worker";
         internal static readonly string Shared = @"Global\" + Path.GetFileName(ProjectFolder) + ".";
 #else
         public static readonly string ProjectFolder = Application.StartupPath;
-        static readonly string Prefix = @"Local\AudioDeviceManager." + Startup.Sid + ".";
-        internal static readonly string Shared = @"Global\AudioDeviceManager." + Startup.Sid + ".";
+        // Keep one mixer writer per desktop, but only signal our own portable copy.
+        static readonly string UserPrefix = "AudioDeviceManager." + Startup.Sid + ".";
+        static readonly string WorkerMutex = @"Local\" + UserPrefix + "Worker";
+        static readonly string Instance = UserPrefix + DirectoryId() + ".";
+        static readonly string Prefix = @"Local\" + Instance;
+        internal static readonly string Shared = @"Global\" + Instance;
+
+        static string DirectoryId()
+        {
+            using (var hash = System.Security.Cryptography.SHA256.Create())
+                return BitConverter.ToString(hash.ComputeHash(System.Text.Encoding.UTF8.GetBytes(ProjectFolder.ToUpperInvariant())), 0, 16);
+        }
 #endif
         internal static readonly string LogFolder = Path.Combine(ProjectFolder, ".build");
         public static bool Running { get { return Exists(Prefix + "Stop"); } }
@@ -48,6 +59,12 @@ namespace AudioDeviceManager
         public static void Start()
         {
             if (Running) return;
+            Mutex other;
+            if (Mutex.TryOpenExisting(WorkerMutex, out other))
+            {
+                other.Dispose();
+                throw new InvalidOperationException("已有其他副本的后台在运行，请先在原目录停止后台。");
+            }
             using (Process p = Process.Start(new ProcessStartInfo(Exe, "--worker") { UseShellExecute = false, CreateNoWindow = true }))
             {
                 for (int i = 0; i < 50 && !Running && !p.HasExited; i++) Thread.Sleep(100);
@@ -82,17 +99,9 @@ namespace AudioDeviceManager
             return new EventWaitHandle(false, EventResetMode.ManualReset, Shared + name, out first, security);
         }
 
-        internal static void Protect(IEnumerable<WallpaperLevel> sessions, float maximum)
-        {
-            foreach (var session in sessions)
-                if (session.Value > maximum)
-                    try { session.Set(maximum); }
-                    catch (System.Runtime.InteropServices.COMException e) { Log(e.Message); }
-        }
-
         // Boot runs in a non-interactive session. Never learn volume changes here,
         // raise a quiet session, or change the interactive user's communications role.
-        public static void RunBoot(Action<IEnumerable<WallpaperLevel>, float> protect)
+        public static void RunBoot(Action<VolumeRules, IEnumerable<SessionLevel>> protect)
         {
             bool first;
             using (var stop = SharedEvent("BootStop", out first))
@@ -109,20 +118,20 @@ namespace AudioDeviceManager
                         File.WriteAllText(Path.Combine(LogFolder, "boot-status.txt"),
                             started.ToString("yyyy-MM-dd HH:mm:ss") + "  开机保护启动" + Environment.NewLine +
                             DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "  " + message + Environment.NewLine +
-                            (found ? "检测到壁纸音频会话" : "未检测到壁纸音频会话"));
+                            (found ? "检测到应用音频会话" : "未检测到应用音频会话"));
                     }
                     catch (IOException) { }
                     catch (UnauthorizedAccessException) { }
                 };
-                record("正在等待壁纸音频");
+                record("正在等待应用音频");
                 while (!stop.WaitOne(0) && !Exists(Shared + "Desktop"))
                 {
                     try
                     {
                         var options = Options.Load();
-                        if (!options.Limit) { record("未启用壁纸音量保护"); return; }
-                        float maximum = Math.Min(options.Percent / 100f, options.Volume ?? 1f);
-                        using (var audio = new Audio())
+                        if (!options.AnyVolumeEnabled) { record("未启用应用音量保护"); return; }
+                        var rules = new VolumeRules(options);
+                        using (var audio = new Audio(rules))
                         {
                             try { audio.Listen(change); } catch (Exception e) { Log(e.Message); }
                             var signals = new WaitHandle[] { stop, change, audio.VolumeChanged };
@@ -130,11 +139,11 @@ namespace AudioDeviceManager
                             do
                             {
                                 var sessions = wake == 2 ? audio.ReadTrackedVolumes() : audio.ReadVolumes(change, Log);
-                                protect(sessions, maximum);
+                                protect(rules, sessions);
                                 if (!found && sessions.Count > 0)
                                 {
                                     found = true;
-                                    record("正在保护壁纸音量");
+                                    record("正在保护应用音量");
                                 }
                                 int delay = !audio.NotificationsReady || wake == 1 ? 350 : 5000;
                                 wake = WaitHandle.WaitAny(signals, delay);
@@ -169,13 +178,13 @@ namespace AudioDeviceManager
                         try
                         {
                             var options = Options.Load();
-                            if (!options.Sync && !options.Limit)
+                            if (!options.Sync && !options.AnyVolumeEnabled)
                             {
                                 WaitHandle.WaitAny(control);
                                 continue;
                             }
-                            using (var memory = options.Limit ? new VolumeMemory(options.Percent, options.Volume) : null)
-                            using (var audio = new Audio())
+                            using (var memory = options.AnyVolumeEnabled ? new VolumeRules(options) : null)
+                            using (var audio = new Audio(memory))
                             {
                                 try { audio.Listen(change); }
                                 catch (Exception e) { Log("切换通知不可用，将定期检查。" + e.Message); }
@@ -183,7 +192,7 @@ namespace AudioDeviceManager
                                 int wake = 2;
                                 do
                                 {
-                                    // A mixer slider change needs only the existing wallpaper sessions.
+                                    // A mixer slider change needs only the existing tracked sessions.
                                     bool rescan = wake != 3;
                                     bool retry = !audio.Listening || wake == 2;
                                     if (options.Sync && rescan)
@@ -195,7 +204,7 @@ namespace AudioDeviceManager
                                             memory.Apply(rescan ? audio.ReadVolumes(change, Log) : audio.ReadTrackedVolumes());
                                             retry |= !audio.NotificationsReady;
                                         }
-                                        catch (Exception e) { retry = true; Log("壁纸限音失败 " + e.Message); }
+                                        catch (Exception e) { retry = true; Log("应用限音失败 " + e.Message); }
                                     // Flush a settled slider without forcing another device scan.
                                     if (memory != null && memory.HasPendingWrite)
                                     {

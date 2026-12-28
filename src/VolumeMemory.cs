@@ -7,8 +7,9 @@ using System.Runtime.InteropServices;
 namespace AudioDeviceManager
 {
     // Each instance lives only as long as one session on one endpoint.
-    sealed class WallpaperLevel
+    sealed class SessionLevel
     {
+        public string Key;
         public float Value;
         public bool Active, Preferred;
         public Action<float> Set;
@@ -16,23 +17,89 @@ namespace AudioDeviceManager
         public int Priority { get { return (Active ? 2 : 0) + (Preferred ? 1 : 0); } }
     }
 
+    // A single scan feeds all enabled rules, even when one app has several PIDs.
+    sealed class VolumeRules : IDisposable
+    {
+        readonly Dictionary<string, VolumeMemory> groups =
+            new Dictionary<string, VolumeMemory>(StringComparer.OrdinalIgnoreCase);
+        readonly List<VolumeMemory> memories = new List<VolumeMemory>();
+
+        public VolumeRules(Options options)
+        {
+            if (!options.VolumeEnabled) return;
+            var shared = new Dictionary<string, VolumeMemory>();
+            foreach (var app in options.Applications)
+            {
+                if (!app.Enabled) continue;
+                VolumeMemory memory;
+                if (app.Group == null || !shared.TryGetValue(app.Group, out memory))
+                {
+                    memory = new VolumeMemory(app.Percent, app.Volume, app.Name, app.Group);
+                    if (app.Group != null) shared.Add(app.Group, memory);
+                    memories.Add(memory);
+                }
+                groups.Add(AppRule.GroupKey(app.Name), memory);
+            }
+        }
+
+        public string Match(string name, Func<string> path = null)
+        {
+            name = AppRule.GroupKey(name, path);
+            return groups.ContainsKey(name) ? name : null;
+        }
+
+        public void Apply(IEnumerable<SessionLevel> sessions)
+        {
+            foreach (var group in memories) group.Sessions.Clear();
+            foreach (var session in sessions)
+            {
+                VolumeMemory group;
+                if (groups.TryGetValue(session.Key, out group)) group.Sessions.Add(session);
+            }
+            foreach (var group in memories)
+                if (group.Sessions.Count != 0) group.Apply(group.Sessions);
+        }
+
+        public void Protect(IEnumerable<SessionLevel> sessions)
+        {
+            foreach (var session in sessions)
+            {
+                VolumeMemory group;
+                if (!groups.TryGetValue(session.Key, out group)) continue;
+                float maximum = group.Maximum;
+                if (session.Value > maximum)
+                    try { session.Set(maximum); }
+                    catch (COMException e) { Worker.Log(e.Message); }
+            }
+        }
+
+        public bool HasPendingWrite
+        {
+            get
+            {
+                foreach (var group in memories) if (group.HasPendingWrite) return true;
+                return false;
+            }
+        }
+
+        public void Flush() { foreach (var group in memories) group.Flush(); }
+        public void Dispose() { Flush(); }
+    }
+
     sealed class VolumeMemory : IDisposable
     {
+        internal readonly List<SessionLevel> Sessions = new List<SessionLevel>();
+        readonly string name, volumeGroup;
         readonly float ceiling;
         readonly Stopwatch pending = new Stopwatch();
         float? remembered, saved;
 
-        public static float? Read()
-        {
-            try { return Options.Load().Volume; }
-            catch (InvalidDataException) { }
-            catch (IOException) { }
-            catch (UnauthorizedAccessException) { }
-            return null;
-        }
+        internal float Maximum { get { return remembered ?? ceiling; } }
 
-        public VolumeMemory(int percent, float? initialVolume)
+        public VolumeMemory(int percent, float? initialVolume, string name, string volumeGroup = null)
         {
+            this.name = name;
+            this.volumeGroup = volumeGroup;
             ceiling = percent / 100f;
             saved = remembered = initialVolume;
             if (remembered > ceiling) remembered = ceiling;
@@ -40,9 +107,9 @@ namespace AudioDeviceManager
 
         // Decide once per scan before writing, so an old level on a second device
         // cannot undo a slider movement observed on the first device.
-        public void Apply(IEnumerable<WallpaperLevel> sessions)
+        public void Apply(IEnumerable<SessionLevel> sessions)
         {
-            WallpaperLevel source = null;
+            SessionLevel source = null;
             foreach (var s in sessions)
             {
                 if (remembered.HasValue)
@@ -69,7 +136,7 @@ namespace AudioDeviceManager
                 catch (COMException e)
                 {
                     s.Established = false;
-                    Worker.Log("壁纸音量写入失败 " + e.Message);
+                    Worker.Log("应用音量写入失败 " + e.Message);
                 }
             }
             if (!saved.HasValue || !pending.IsRunning || pending.ElapsedMilliseconds >= 350) Flush();
@@ -84,13 +151,13 @@ namespace AudioDeviceManager
             if (!remembered.HasValue || saved == remembered) return;
             try
             {
-                Options.Remember(remembered.Value);
+                Options.Remember(remembered.Value, name, volumeGroup);
                 saved = remembered;
                 pending.Reset();
             }
-            catch (IOException e) { Worker.Log("保存壁纸音量失败 " + e.Message); }
+            catch (IOException e) { Worker.Log("保存应用音量失败 " + e.Message); }
             catch (InvalidDataException e) { Worker.Log(e.Message); }
-            catch (UnauthorizedAccessException e) { Worker.Log("保存壁纸音量失败 " + e.Message); }
+            catch (UnauthorizedAccessException e) { Worker.Log("保存应用音量失败 " + e.Message); }
         }
 
         public void Dispose() { Flush(); }
